@@ -5,3 +5,4 @@ __pycache__/
 config/offline_commands.json
 
 config/offline_commands.local.json
+.DS_Store

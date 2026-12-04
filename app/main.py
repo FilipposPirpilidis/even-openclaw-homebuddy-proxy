@@ -38,7 +38,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bridge: TelegramBridge | OpenClawBridge
-if settings.openclaw_transport == "direct":
+if settings.openclaw_transport in {"direct", "hermes"}:
     bridge = OpenClawBridge(settings)
 else:
     bridge = TelegramBridge(settings)
@@ -115,7 +115,11 @@ def completion(answer: str, model: str | None = None) -> dict[str, Any]:
         "id": f"chatcmpl_{uuid.uuid4()}",
         "object": "chat.completion",
         "created": int(time.time()),
-        "model": model or f"{settings.openclaw_transport}/openclaw",
+        "model": model or (
+            "direct/hermes"
+            if settings.openclaw_transport == "hermes"
+            else f"{settings.openclaw_transport}/openclaw"
+        ),
         "choices": [
             {
                 "index": 0,
@@ -145,6 +149,11 @@ def authorize(authorization: str | None) -> None:
 
 
 def require_location_context() -> None:
+    if settings.openclaw_transport == "hermes":
+        raise HTTPException(
+            status_code=409,
+            detail="Location context is not connected to Hermes",
+        )
     if not settings.location_context_enabled:
         raise HTTPException(
             status_code=409,
@@ -229,7 +238,9 @@ async def health() -> dict[str, Any]:
         "ok": True,
         "status": "live",
         "transport": settings.openclaw_transport,
-        "openclaw_agent": settings.openclaw_agent,
+        "openclaw_agent": (
+            None if settings.openclaw_transport == "hermes" else settings.openclaw_agent
+        ),
         "telegram_target_id": (
             settings.telegram_target_id
             if settings.openclaw_transport == "telegram"
@@ -237,8 +248,12 @@ async def health() -> dict[str, Any]:
         ),
         "home_assistant_offline_commands": offline_router.enabled,
         "offline_command_count": len(offline_router.commands),
-        "location_context_enabled": settings.location_context_enabled,
-        "last_location_available": location_store.available,
+        "location_context_enabled": (
+            settings.location_context_enabled and settings.openclaw_transport != "hermes"
+        ),
+        "last_location_available": (
+            settings.openclaw_transport != "hermes" and location_store.available
+        ),
     }
 
 
@@ -284,16 +299,15 @@ async def chat_completions(
     reset_response = session_reset_response(text)
     if (
         reset_response is not None
-        and settings.openclaw_transport == "direct"
         and isinstance(bridge, OpenClawBridge)
     ):
         try:
             await bridge.reset_session()
         except OpenClawBridgeUnavailable as error:
-            logger.error("OpenClaw session reset failed: %s", error)
+            logger.error("%s session reset failed: %s", bridge.backend, error)
             raise HTTPException(
                 status_code=503,
-                detail="OpenClaw session reset failed",
+                detail=f"{bridge.backend} session reset failed",
             ) from error
         return completion(reset_response)
 
@@ -306,19 +320,20 @@ async def chat_completions(
     if offline_answer is not None:
         return completion(offline_answer)
 
+    backend = bridge.backend if isinstance(bridge, OpenClawBridge) else "OpenClaw"
     try:
         answer = await bridge.ask(text)
     except (TelegramBridgeTimeout, OpenClawBridgeTimeout) as error:
         logger.error("Upstream response timed out: %s", error)
         raise HTTPException(
             status_code=504,
-            detail="OpenClaw response timed out",
+            detail=f"{backend} response timed out",
         ) from error
     except (TelegramBridgeUnavailable, OpenClawBridgeUnavailable) as error:
-        logger.error("OpenClaw transport unavailable: %s", error)
+        logger.error("%s transport unavailable: %s", backend, error)
         raise HTTPException(
             status_code=503,
-            detail="OpenClaw transport is unavailable",
+            detail=f"{backend} transport is unavailable",
         ) from error
 
     return completion(answer)
@@ -357,10 +372,7 @@ async def reset_session(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     authorize(authorization)
-    if (
-        settings.openclaw_transport != "direct"
-        or not isinstance(bridge, OpenClawBridge)
-    ):
+    if not isinstance(bridge, OpenClawBridge):
         raise HTTPException(
             status_code=409,
             detail="Proxy-managed reset is available only in direct mode",
@@ -368,10 +380,10 @@ async def reset_session(
     try:
         await bridge.reset_session()
     except OpenClawBridgeUnavailable as error:
-        logger.error("OpenClaw session reset failed: %s", error)
+        logger.error("%s session reset failed: %s", bridge.backend, error)
         raise HTTPException(
             status_code=503,
-            detail="OpenClaw session reset failed",
+            detail=f"{bridge.backend} session reset failed",
         ) from error
     return {
         "reset": True,

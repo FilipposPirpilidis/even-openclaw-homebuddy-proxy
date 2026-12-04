@@ -27,6 +27,8 @@ This proxy ---------------> Home Assistant
     |                       (optional local commands)
     +---------------------> OpenClaw Gateway (direct mode)
     |
+    +---------------------> Hermes Agent API (Hermes mode)
+    |
     +---------------------> Telegram bot -> OpenClaw (Telegram mode)
 ```
 
@@ -60,7 +62,7 @@ answer after OpenClaw completes the turn.
 
 - A Linux machine with Docker and Docker Compose. A Raspberry Pi 4 or newer is
   a good fit.
-- An OpenClaw installation reachable from the proxy host.
+- An OpenClaw or Hermes installation reachable from the proxy container.
 - Direct mode: the Gateway Chat Completions endpoint and its bearer token.
 - Telegram mode: a working OpenClaw Telegram channel, its bot, and Telegram API
   credentials from [my.telegram.org](https://my.telegram.org).
@@ -80,7 +82,7 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Open `.env`, choose `direct` or `telegram`, and set the public proxy token and
+Open `.env`, choose `direct`, `telegram`, or `hermes`, and set the proxy token and
 bind address:
 
 ```dotenv
@@ -129,9 +131,49 @@ gives the glasses a stable OpenClaw conversation without trusting a caller-
 supplied session identifier. The Compose service maps `host.docker.internal`
 to the Linux Docker host automatically.
 
-#### Starting a fresh direct conversation
+### Direct Hermes mode
 
-Direct mode recognizes these exact chat commands before contacting OpenClaw:
+The client still talks to this proxy's `/v1/chat/completions` with its existing
+proxy token and model ID. Local Home Assistant commands still run before routing
+ordinary chat. No Telegram credentials are needed in this mode.
+
+On the Hermes host, enable the regular [Hermes API Server](https://hermes-agent.nousresearch.com/docs/user-guide/features/api-server)
+and verify it locally first. The Webapp port is **not** the API port. Give the
+proxy container a private route to the API, for example through a secured SSH
+tunnel or a private HTTPS endpoint. Don't publish the API to the internet:
+the API key can authorize use of the Hermes agent's enabled tools. For an SSH
+tunnel, ensure the listener is reachable **from the container**; the Pi host's
+`127.0.0.1` is not the container's loopback.
+
+In the deployed proxy's existing `.env`:
+
+```dotenv
+OPENCLAW_TRANSPORT=hermes
+HERMES_BASE_URL=https://hermes-private.example.net
+HERMES_API_KEY=your_hermes_api_server_key
+HERMES_MODEL=hermes-agent
+```
+
+Use the actual private origin with no `/v1` suffix. The upstream key must match
+Hermes' `API_SERVER_KEY`; do not put it into the client or replace
+`PROXY_BEARER_TOKEN`. Rebuild/recreate only the proxy service:
+
+```bash
+docker compose config --quiet &&
+  docker compose up -d --build --no-deps telegram-proxy
+```
+
+Check `/healthz` for `transport: hermes`, then send an authenticated completion
+to test upstream reachability. Health by itself does not probe Hermes.
+Hermes uses a proxy-generated session ID stored separately under
+`/data/hermes-session.json`. Reset commands start a new Hermes chat without
+deleting history. OpenClaw's saved location is not forwarded to Hermes.
+To switch back, restore `OPENCLAW_TRANSPORT=direct` (or `telegram`) and recreate
+the proxy. A failed Hermes request never automatically falls back to OpenClaw.
+
+### Starting a fresh direct conversation
+
+Both direct backends recognize these exact chat commands before contacting the agent:
 
 - `/new` or `/reset`
 - `new conversation`, `start a new conversation`, or `reset our conversation`
@@ -142,7 +184,9 @@ Matching is case-, accent-, and trailing-punctuation-insensitive, but remains
 exact. A longer discussion containing those words does not reset the session.
 The proxy rotates the stable OpenClaw `user` identity and stores it at
 `OPENCLAW_SESSION_STATE_PATH`, inside the existing `/data` volume, so the new
-conversation survives container restarts. Old OpenClaw sessions are retained.
+conversation survives container restarts. In Hermes mode the equivalent is
+the `X-Hermes-Session-Id` header and `HERMES_SESSION_STATE_PATH`.
+Old sessions are retained.
 
 Apps may reset the same session explicitly with the proxy bearer token:
 

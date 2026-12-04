@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,15 +12,22 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    openclaw_transport: Literal["telegram", "direct"] = "telegram"
+    openclaw_transport: Literal["telegram", "direct", "hermes"] = "telegram"
     openclaw_base_url: str = "http://host.docker.internal:18789"
     openclaw_gateway_token: str = ""
     openclaw_agent: str = "openclaw/default"
     openclaw_session_user: str = "even-homebuddy-glasses"
     openclaw_session_state_path: str = "/data/openclaw-session.json"
     openclaw_timeout_seconds: float = Field(default=240, gt=0)
+
+    hermes_base_url: str = ""
+    hermes_api_key: str = ""
+    hermes_model: str = "hermes-agent"
+    hermes_session_state_path: str = "/data/hermes-session.json"
+    hermes_timeout_seconds: float = Field(default=240, gt=0)
 
     location_context_enabled: bool = False
     location_state_path: str = "/data/client-location.json"
@@ -68,9 +76,9 @@ class Settings(BaseSettings):
     def normalize_log_level(cls, value: str) -> str:
         return value.upper()
 
-    @field_validator("openclaw_base_url")
+    @field_validator("openclaw_base_url", "hermes_base_url")
     @classmethod
-    def normalize_openclaw_base_url(cls, value: str) -> str:
+    def normalize_base_url(cls, value: str) -> str:
         return value.strip().rstrip("/")
 
     @field_validator("location_nominatim_base_url")
@@ -117,6 +125,21 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "LOCATION_OSM_USER_AGENT is required for OSM enrichment"
                 )
+        elif self.openclaw_transport == "hermes":
+            url = urlsplit(self.hermes_base_url)
+            if (
+                url.scheme not in {"http", "https"} or not url.hostname
+                or url.username is not None or url.password is not None
+                or url.path or url.query or url.fragment
+            ):
+                raise ValueError("HERMES_BASE_URL must be an HTTP(S) origin without /v1")
+            if len(self.hermes_api_key.strip()) < 16:
+                # Do not echo the key when reporting invalid settings.
+                raise ValueError("HERMES_API_KEY must contain at least 16 characters")
+            if not self.hermes_model.strip() or not self.hermes_session_state_path.strip():
+                raise ValueError("HERMES_MODEL and HERMES_SESSION_STATE_PATH are required")
+            if self.hermes_session_state_path == self.openclaw_session_state_path:
+                raise ValueError("Hermes and OpenClaw require separate session state files")
         else:
             if self.telegram_api_id <= 0 or not self.telegram_api_hash:
                 raise ValueError(
